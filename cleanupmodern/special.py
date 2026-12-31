@@ -19,6 +19,7 @@ from .safety import (
     safe_lstat,
 )
 from . import sqlite_clean
+from .procenv import clean_child_env
 
 
 _shell32 = ctypes.windll.shell32
@@ -421,6 +422,7 @@ def handle_pnpm_prune(task: Task, ctx, result: TaskResult) -> None:
         cp = subprocess.run(
             [exe, "store", "prune"],
             capture_output=True, text=True, timeout=300, creationflags=creationflags,
+            env=clean_child_env(),
         )
         free_after = free_disk_space_bytes(os.path.expanduser("~"))
         gained = max(0, free_after - free_before)

@@ -142,7 +142,7 @@ Keep both files in the same folder so `CleanUpModern.exe --dry-run` and the in-a
 - **Activity Log tab:** Timestamped progress, per-task results, explanations for skipped/denied items, and one-click **Open Last Report** / **Open Logs Folder**.
 - **Maintenance & Automation tab:** Explicit user-initiated buttons only:
   - DISM `/Online /Cleanup-Image /StartComponentCleanup` (never `/ResetBase`), with live output and Cancel support.
-  - Windows Disk Cleanup (`cleanmgr /autoclean` via UAC) for Windows Update / `Windows.old` cleanup through Microsoft's official UI.
+  - Windows Disk Cleanup (`cleanmgr.exe` interactive UI) so you can review categories (including **Clean up system files** for Windows Update / `Windows.old`) yourself.
   - `ipconfig /flushdns`.
   - **Restart Windows Explorer** (prompted automatically after MRU/thumbnail cleaning so Explorer doesn't rewrite in-memory MRUs).
   - Logon AutoRun switch and Windows Scheduled Task creator/remover.
@@ -164,9 +164,28 @@ Non-destructive tests run exclusively on temporary fixtures (no real caches, bro
 
 ```powershell
 python -W error tests/test_cleaner.py
+python -W error tests/test_hardening.py
+python -W error tests/test_procenv.py
 ```
 
-Covered: preview byte accuracy, root preservation, NTFS junction non-following, >260-character deep paths, minimum age filtering, locked file skipping, secure overwrite, Chromium cookie whitelist with WAL frames, Firefox bookmark preservation, browser-running DB protection, isolated HKCU registry MRU cleaning, custom directories/globs, domain matching edge cases, and CLI non-destructive behavior.
+Covered (36 tests): preview byte accuracy, root preservation, NTFS junction non-following, >260-character deep paths, minimum age filtering, locked file skipping, secure overwrite, Chromium cookie whitelist with WAL frames, Firefox bookmark preservation, browser-running DB protection, isolated HKCU registry MRU cleaning, custom directories/globs, domain matching edge cases, cross-task path deduplication, report writers (`html`/`txt`/`csv`/`json`), pause/resume/cancel, CLI isolated real-clean runs, and subprocess/ShellExecute environment hygiene (`_PYI_*` leakage prevention).
+
+---
+
+## Troubleshooting
+
+### “Failed to load Python DLL … `_MEIxxxxxx\python313.dll`. LoadLibrary: The specified module could not be found.”
+
+PyInstaller `--onefile` executables unpack to a temporary `%TEMP%\_MEIxxxxxx` folder and export `_PYI_*` environment variables so child processes can share that runtime. If a PyInstaller onefile app launches a **long-lived** program (such as `explorer.exe`, a terminal, or a launcher) without cleaning its environment, that program keeps pointing to a `_MEI` folder that gets **deleted as soon as the original app closes**. Afterwards, every PyInstaller onefile EXE launched from it fails at startup with that error.
+
+**CleanUp! Modern prevents this from its side:**
+- `procenv.py` scrubs `_PYI_*`, `TCL_LIBRARY`, `TK_LIBRARY` and `_MEI` `PATH` entries from every child process it spawns (including **Restart Explorer**, `cleanmgr`, `schtasks`, `pnpm`, sibling CLI forwarding) and sets PyInstaller's official `PYINSTALLER_RESET_ENVIRONMENT=1`.
+- UAC elevation (`ShellExecuteW "runas"`) and **Open Last Report / Open Logs Folder** (`os.startfile`) run inside a sanitized environment context, and `run_entry.main()` scrubs `os.environ` on startup.
+
+**If you hit this error from an already-open third-party terminal/launcher:**
+1. **Double-clicking in Windows Explorer** works once Explorer has a clean environment (restart Explorer or reboot to clear an old poisoned shell).
+2. In an already-open PowerShell window whose parent process had stale `_PYI_*` variables, run `$env:PYINSTALLER_RESET_ENVIRONMENT = '1'` first — or close and reopen the terminal / launcher app after restarting Explorer.
+3. Malwarebytes / IObit / Windows Defender real-time scanning can occasionally slow first-time `_MEI` extraction; if an error persists even from a clean Explorer session, check their quarantine logs.
 
 ---
 
@@ -190,6 +209,7 @@ CleanUpModern/
     config.py                 # Settings & LifetimeStats persistence (atomic JSON writes)
     models.py                 # Task, TaskResult, RunSummary, categories, preset levels
     safety.py                 # Long paths, reparse checks, safe walkers, graceful close, UAC
+    procenv.py                # Subprocess/ShellExecute env hygiene (no _PYI_* / _MEI leakage)
     sqlite_clean.py           # Copy-edit-verify-swap SQLite engine & cookie/history mutators
     browsers.py               # Chromium + Opera + Firefox discovery & browser tasks
     tasks.py                  # System, apps/dev & privacy/Explorer catalog + custom tasks

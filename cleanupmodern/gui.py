@@ -14,6 +14,7 @@ from pathlib import Path
 import customtkinter as ctk
 
 from . import APP_NAME, APP_SLUG, __version__
+from .procenv import startfile
 from .config import Settings, load_settings, save_settings, load_stats, data_dir
 from .engine import CleanEngine, format_bytes
 from .models import Task, TaskResult, RunSummary, CATEGORY_ORDER
@@ -767,7 +768,7 @@ class CleanUpModernApp(ctk.CTk):
                 pass
         if p and os.path.exists(p):
             try:
-                os.startfile(p)  # type: ignore[attr-defined]
+                startfile(p)
             except OSError as exc:
                 self._log_line(f"Could not open report: {exc}")
         else:
@@ -776,7 +777,7 @@ class CleanUpModernApp(ctk.CTk):
     def _open_logs_folder(self):
         folder = self.settings.effective_log_dir()
         try:
-            os.startfile(str(folder))  # type: ignore[attr-defined]
+            startfile(folder)
         except OSError as exc:
             self._log_line(f"Could not open log folder: {exc}")
 

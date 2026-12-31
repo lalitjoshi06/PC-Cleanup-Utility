@@ -19,6 +19,7 @@ from typing import Callable
 
 from . import APP_SLUG
 from .safety import is_admin, cli_command_base
+from .procenv import clean_child_env
 
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -45,6 +46,7 @@ def run_command_streaming(
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW,
+            env=clean_child_env(),
         )
     except OSError as exc:
         msg = f"Failed to start {argv[0]}: {exc}"
@@ -54,6 +56,7 @@ def run_command_streaming(
 
     start = time.time()
     assert proc.stdout is not None
+    stdout_pipe = proc.stdout
     # Read incrementally; use a reader thread to avoid pipe deadlock on Windows
     import threading
     import queue
@@ -62,7 +65,7 @@ def run_command_streaming(
 
     def _reader():
         try:
-            for raw in iter(proc.stdout.readline, b""):
+            for raw in iter(stdout_pipe.readline, b""):
                 if not raw:
                     break
                 text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -75,55 +78,64 @@ def run_command_streaming(
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
 
-    finished_stream = False
-    while True:
-        if cancel_check and cancel_check():
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=3)
-            except Exception:
+    try:
+        finished_stream = False
+        while True:
+            if cancel_check and cancel_check():
                 try:
-                    proc.kill()
+                    proc.terminate()
                 except OSError:
                     pass
                 try:
-                    proc.wait(timeout=2)
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                if on_line:
+                    on_line("[Cancelled by user]")
+                return -2, "\n".join(tail[-10:])
+
+            if time.time() - start > timeout_sec:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
                 except Exception:
                     pass
-            if on_line:
-                on_line("[Cancelled by user]")
-            return -2, "\n".join(tail[-10:])
-
-        if time.time() - start > timeout_sec:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            if on_line:
-                on_line(f"[Timed out after {timeout_sec // 60} minutes]")
-            return -3, "\n".join(tail[-10:])
-
-        try:
-            item = q.get(timeout=0.2)
-            if item is None:
-                finished_stream = True
-            else:
-                tail.append(item)
-                if len(tail) > 40:
-                    tail.pop(0)
                 if on_line:
-                    on_line(item)
-        except queue.Empty:
+                    on_line(f"[Timed out after {timeout_sec // 60} minutes]")
+                return -3, "\n".join(tail[-10:])
+
+            try:
+                item = q.get(timeout=0.2)
+                if item is None:
+                    finished_stream = True
+                else:
+                    tail.append(item)
+                    if len(tail) > 40:
+                        tail.pop(0)
+                    if on_line:
+                        on_line(item)
+            except queue.Empty:
+                pass
+
+            if finished_stream and proc.poll() is not None:
+                break
+
+        rc = proc.wait()
+        t.join(timeout=2)
+        return rc, "\n".join(tail[-10:])
+    finally:
+        t.join(timeout=1.5)
+        try:
+            stdout_pipe.close()
+        except OSError:
             pass
-
-        if finished_stream and proc.poll() is not None:
-            break
-
-    rc = proc.wait()
-    return rc, "\n".join(tail[-10:])
 
 
 def dism_component_cleanup(on_line: Callable[[str], None] | None = None, cancel_check=None) -> tuple[int, str]:
@@ -147,39 +159,48 @@ def launch_disk_cleanup(system_files: bool = False) -> tuple[bool, str]:
     For deep system categories, Windows may prompt for elevation via cleanmgr's own UI flow.
     """
     try:
+        env = clean_child_env()
         if system_files and not is_admin():
             # Open normal Disk Cleanup UI; user can choose "Clean up system files" there (triggers UAC).
-            subprocess.Popen(["cleanmgr.exe"], creationflags=0)
+            subprocess.Popen(["cleanmgr.exe"], creationflags=0, env=env)
             return True, "Launched Windows Disk Cleanup. Click 'Clean up system files' inside it for Windows Update / previous installation cleanup."
-        subprocess.Popen(["cleanmgr.exe"], creationflags=0)
+        subprocess.Popen(["cleanmgr.exe"], creationflags=0, env=env)
         return True, "Launched Windows Disk Cleanup (cleanmgr.exe). Review categories before confirming; for system cleanup choose 'Clean up system files'."
     except OSError as exc:
         return False, f"Could not start cleanmgr.exe: {exc}"
 
 
 def restart_explorer() -> tuple[bool, str]:
-    """Gracefully restart Windows Explorer so MRU lists and thumbnail/icon caches refresh."""
+    """Gracefully restart Windows Explorer so MRU lists and thumbnail/icon caches refresh.
+
+    Critical: Explorer is a long-lived shell that parents every desktop double-click
+    and Start Menu launch. It must receive a clean environment (never our PyInstaller
+    _PYI_* / _MEI / TCL_LIBRARY variables), otherwise every PyInstaller app launched
+    from the desktop breaks once our temp folder is deleted.
+    """
+    env = clean_child_env()
+    no_win = CREATE_NO_WINDOW
     try:
         # Ask Explorer to exit cleanly first; do not force-kill unless it is still running.
-        subprocess.run(["taskkill.exe", "/IM", "explorer.exe"], capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+        subprocess.run(["taskkill.exe", "/IM", "explorer.exe"], capture_output=True, timeout=10, creationflags=no_win, env=env)
         time.sleep(1.5)
-        cp = subprocess.run(["tasklist.exe", "/FI", "IMAGENAME eq explorer.exe", "/NH"], capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+        cp = subprocess.run(["tasklist.exe", "/FI", "IMAGENAME eq explorer.exe", "/NH"], capture_output=True, text=True, timeout=10, creationflags=no_win, env=env)
         still_running = "explorer.exe" in (cp.stdout or "").lower()
         if still_running:
             # Last resort: Explorer did not exit cleanly.
-            subprocess.run(["taskkill.exe", "/F", "/IM", "explorer.exe"], capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+            subprocess.run(["taskkill.exe", "/F", "/IM", "explorer.exe"], capture_output=True, timeout=10, creationflags=no_win, env=env)
             time.sleep(0.5)
-            cp2 = subprocess.run(["tasklist.exe", "/FI", "IMAGENAME eq explorer.exe", "/NH"], capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+            cp2 = subprocess.run(["tasklist.exe", "/FI", "IMAGENAME eq explorer.exe", "/NH"], capture_output=True, text=True, timeout=10, creationflags=no_win, env=env)
             still_running = "explorer.exe" in (cp2.stdout or "").lower()
 
         if not still_running:
-            subprocess.Popen(["explorer.exe"], creationflags=0)
+            subprocess.Popen(["explorer.exe"], creationflags=0, env=clean_child_env())
         return True, "Windows Explorer restarted. Taskbar and File Explorer windows will refresh."
     except Exception as exc:
         try:
-            cp = subprocess.run(["tasklist.exe", "/FI", "IMAGENAME eq explorer.exe", "/NH"], capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+            cp = subprocess.run(["tasklist.exe", "/FI", "IMAGENAME eq explorer.exe", "/NH"], capture_output=True, text=True, timeout=10, creationflags=no_win, env=clean_child_env())
             if "explorer.exe" not in (cp.stdout or "").lower():
-                subprocess.Popen(["explorer.exe"], creationflags=0)
+                subprocess.Popen(["explorer.exe"], creationflags=0, env=clean_child_env())
         except Exception:
             pass
         return False, f"Explorer restart encountered an issue: {exc}"
@@ -289,6 +310,7 @@ def manage_scheduled_task(
         cp = subprocess.run(
             ["schtasks.exe", "/Delete", "/TN", task_name, "/F"],
             capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW,
+            env=clean_child_env(),
         )
         ok = cp.returncode == 0
         msg = (cp.stdout or cp.stderr).strip()
@@ -304,7 +326,7 @@ def manage_scheduled_task(
     try:
         xml_path.write_text(xml_text, encoding="utf-16")
         cmd = ["schtasks.exe", "/Create", "/TN", task_name, "/XML", str(xml_path), "/F"]
-        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW)
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW, env=clean_child_env())
         ok = cp.returncode == 0
         msg = (cp.stdout or cp.stderr).strip()
         if ok:

@@ -17,6 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .procenv import clean_child_env, sanitize_own_environment
+
 ERROR_ALREADY_EXISTS = 183
 
 
@@ -114,6 +116,7 @@ def _forward_to_sibling_cli(sibling: Path, args: list[str]) -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         creationflags=creationflags,
+        env=clean_child_env(),
     )
     out_b, err_b = proc.communicate()
     _emit_captured_output(out_b or b"", err_b or b"")
@@ -163,6 +166,10 @@ def _try_gui_single_instance() -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Remove onefile parent-handoff vars from our live env so UAC relaunches,
+    # os.startfile and any third-party spawns never point at our temp _MEI dir.
+    sanitize_own_environment()
+
     raw_args = list(sys.argv[1:] if argv is None else argv)
     args = _normalize_legacy_args(raw_args)
 

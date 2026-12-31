@@ -21,6 +21,7 @@ from typing import Callable, Iterator
 import psutil
 
 from . import APP_SLUG
+from .procenv import clean_env_for_shell
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
@@ -466,7 +467,8 @@ def elevate_current_process(extra_args: list[str] | None = None) -> bool:
     params = subprocess_list_to_cmdline(params_list)
     cwd = os.getcwd()
     try:
-        rc = _shell32.ShellExecuteW(None, "runas", sys.executable, params, cwd, 1)
+        with clean_env_for_shell():
+            rc = _shell32.ShellExecuteW(None, "runas", sys.executable, params, cwd, 1)
         return rc > 32
     except Exception:
         return False
